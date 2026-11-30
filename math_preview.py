@@ -331,8 +331,11 @@ class MathRenderWorker(QThread):
                 tex_file = tdir / "preview.tex"
                 tex_file.write_text(self.tex_source, encoding="utf-8")
 
+                from help_dialogs import find_tex_binary
+
+                pdflatex_bin = find_tex_binary("pdflatex") or "pdflatex"
                 proc = subprocess.run(
-                    ["pdflatex", "-interaction=nonstopmode", "-halt-on-error", "preview.tex"],
+                    [pdflatex_bin, "-interaction=nonstopmode", "-halt-on-error", "preview.tex"],
                     cwd=tmp,
                     capture_output=True,
                     text=True,

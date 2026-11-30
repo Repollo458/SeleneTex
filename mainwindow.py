@@ -83,7 +83,15 @@ from math_preview import (
     extract_safe_math_preamble,
     get_cached_preview,
 )
-from help_dialogs import APP_VERSION, AboutDialog, EnvironmentCheckDialog
+from help_dialogs import (
+    APP_VERSION,
+    AboutDialog,
+    EnvironmentCheckDialog,
+    find_tex_binary,
+    sync_process_tex_path,
+)
+from collaboration import CollabDialog, CollabSession
+from git_sync import GitSyncDialog, get_repo_status
 from preferences import (
     CommandPaletteDialog,
     PaletteCommand,
@@ -204,6 +212,19 @@ class MainWindow(QMainWindow):
         act_export_zip.triggered.connect(self.export_project_zip)
 
         self.ui.menuFile.addSeparator()
+        act_collab = self.ui.menuFile.addAction("Colaborar en tiempo real...")
+        act_collab.triggered.connect(self.open_collab_dialog)
+
+        act_git_sync = self.ui.menuFile.addAction("Sincronizar con Git / GitHub...")
+        act_git_sync.triggered.connect(self.open_git_sync_dialog)
+
+        self.collab_session = CollabSession(self)
+        self.collab_session.state_changed.connect(self._on_collab_state_changed)
+        self.collab_session.error_occurred.connect(self._on_collab_error)
+        self.collab_session.info_message.connect(self._on_collab_info)
+        self.collab_session.guest_document_ready.connect(self._on_collab_guest_document_ready)
+
+        self.ui.menuFile.addSeparator()
         act_prefs = self.ui.menuFile.addAction("Preferencias...")
         act_prefs.setShortcut("Ctrl+,")
         act_prefs.triggered.connect(self.open_preferences)
@@ -224,10 +245,12 @@ class MainWindow(QMainWindow):
         self.auto_compiler_timer.setInterval(self._autocompile_ms)
         self.auto_compiler_timer.timeout.connect(self.action_compile_triggered)
 
+        sync_process_tex_path()
         self.compiler = QProcess(self)
         self.compiler.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
         self.compiler.readyReadStandardOutput.connect(self.on_compile_output)
         self.compiler.finished.connect(self.on_compile_finished)
+        self.compiler.errorOccurred.connect(self.on_compile_process_error)
         self.ui.logView.cursorPositionChanged.connect(self.on_log_cursor_changed)
 
         self.log_highlighter = LogHighlighter(self.ui.logView.document())
@@ -560,6 +583,9 @@ class MainWindow(QMainWindow):
             return
         if not self.maybe_save(editor):
             return
+
+        if getattr(self, "collab_session", None) is not None and self.collab_session.editor is editor:
+            self.collab_session.stop()
 
         if editor is self._prev_active_editor:
             self._prev_active_editor = None
@@ -1421,7 +1447,57 @@ class MainWindow(QMainWindow):
 
         args = self._build_latexmk_args(target_tex)
         self.ui.logView.clear()
-        self.compiler.start("latexmk", args)
+
+        sync_process_tex_path()
+        latexmk_bin = find_tex_binary("latexmk")
+        can_use_latexmk = bool(latexmk_bin) and (
+            sys.platform != "win32" or bool(find_tex_binary("perl"))
+        )
+        if can_use_latexmk and latexmk_bin:
+            self.compiler.start(latexmk_bin, args)
+        else:
+            engine_bin_name = LATEX_ENGINES.get(self._compile_engine, "-lualatex").lstrip("-")
+            engine_bin = find_tex_binary(engine_bin_name)
+            if not engine_bin:
+                self._set_compiling_ui(False)
+                self._set_compile_status("error", "Falta TeX")
+                self.set_log_visible(True)
+                self.ui.logView.appendPlainText(
+                    f"No se encontró «{engine_bin_name}» ni «latexmk» en el sistema.\n"
+                    "Abre Ayuda → Comprobar entorno LaTeX para instalar o verificar MiKTeX / TeX Live.\n"
+                )
+                self.statusBar().showMessage(f"No se encontró {engine_bin_name} en el sistema", 5000)
+                self.ui.pdfView.show_error_state()
+                return
+            direct_args = [
+                "-synctex=1",
+                "-interaction=nonstopmode",
+                "-file-line-error",
+            ]
+            if self._shell_escape:
+                direct_args.append("-shell-escape")
+            direct_args.append(target_tex.name)
+            if sys.platform == "win32" and latexmk_bin:
+                self.ui.logView.appendPlainText(
+                    f"[SeleneTeX] Perl no detectado para latexmk; compilando directamente con {engine_bin_name}.\n"
+                )
+            else:
+                self.ui.logView.appendPlainText(
+                    f"[SeleneTeX] latexmk no disponible; compilando directamente con {engine_bin_name}.\n"
+                )
+            self.compiler.start(engine_bin, direct_args)
+
+    def on_compile_process_error(self, error):
+        if error == QProcess.ProcessError.FailedToStart:
+            self._set_compiling_ui(False)
+            self._set_compile_status("error", "Error")
+            self.set_log_visible(True)
+            self.ui.logView.appendPlainText(
+                f"\nNo se pudo iniciar el compilador ({self.compiler.errorString()}).\n"
+                "Comprueba tu distribución LaTeX en Ayuda → Comprobar entorno LaTeX.\n"
+            )
+            self.statusBar().showMessage("No se pudo iniciar el compilador LaTeX", 5000)
+            self.ui.pdfView.show_error_state()
 
     def on_compile_output(self):
         data = self.compiler.readAllStandardOutput().data().decode("utf-8", errors="replace")
@@ -1440,8 +1516,8 @@ class MainWindow(QMainWindow):
             if not line:
                 continue
 
-            # Formato -file-line-error: ./archivo.tex:42: Mensaje de error
-            m_fle = re.match(r"^(?:\./)?([^:\s][^:]*\.tex):(\d+):\s*(.+)$", line)
+            # Formato -file-line-error: ./archivo.tex:42: Mensaje o C:\ruta\archivo.tex:42: Mensaje
+            m_fle = re.match(r"^(?:\.[/\\])?((?:[A-Za-z]:)?[^:\r\n]*\.tex):(\d+):\s*(.+)$", line)
             if m_fle:
                 fpath_str, lnum_str, msg = m_fle.group(1), m_fle.group(2), m_fle.group(3).strip()
                 fpath = pathlib.Path(fpath_str)
@@ -1719,6 +1795,11 @@ class MainWindow(QMainWindow):
 
         if hasattr(self, "btn_status_log"):
             self.btn_status_log.setIcon(svg_icon("terminal", muted, 13, active_color=accent))
+        if hasattr(self, "btn_collab"):
+            collab_col = "#34d399" if getattr(self, "collab_session", None) and self.collab_session.is_active else muted
+            self.btn_collab.setIcon(svg_icon("users", collab_col, 13))
+        if hasattr(self, "btn_git"):
+            self._refresh_git_status_indicator()
 
         if hasattr(self, "btn_toggle_replace"):
             is_open = self.btn_toggle_replace.isChecked()
@@ -1754,7 +1835,7 @@ class MainWindow(QMainWindow):
         if not self.ui.logView.hasFocus():
             return
         line_text = self.ui.logView.textCursor().block().text().strip()
-        m_file = re.match(r"^(?:\./)?([^:\s][^:]*\.tex):(\d+)", line_text)
+        m_file = re.match(r"^(?:\.[/\\])?((?:[A-Za-z]:)?[^:\r\n]*\.tex):(\d+)", line_text)
         if m_file:
             rel_str, line_num = m_file.group(1), int(m_file.group(2))
             anchor = getattr(self, "compiling_file", None) or self.master_file or self.opened_file
@@ -2176,6 +2257,7 @@ class MainWindow(QMainWindow):
             self.lbl_project_folder.setText(label)
             self.lbl_project_folder.setToolTip(str(folder_path))
             self.lbl_project_folder.show()
+        self._refresh_git_status_indicator()
 
     def on_tree_double_clicked(self, index):
         if self.file_model.isDir(index):
@@ -2388,10 +2470,11 @@ class MainWindow(QMainWindow):
             return
         pdf_path = target_tex.with_suffix(".pdf")
         build_dir = target_tex.parent / ".tex_builds" / target_tex.stem
+        synctex_bin = find_tex_binary("synctex") or "synctex"
         try:
             result = subprocess.run(
                 [
-                    "synctex",
+                    synctex_bin,
                     "edit",
                     "-o",
                     f"{page_num}:{x_pt}:{y_pt}:{pdf_path}",
@@ -2422,10 +2505,11 @@ class MainWindow(QMainWindow):
         pdf_path = target_tex.with_suffix(".pdf")
         build_dir = target_tex.parent / ".tex_builds" / target_tex.stem
         line_num = self.ui.editor.textCursor().blockNumber() + 1
+        synctex_bin = find_tex_binary("synctex") or "synctex"
         try:
             result = subprocess.run(
                 [
-                    "synctex",
+                    synctex_bin,
                     "view",
                     "-i",
                     f"{line_num}:1:{self.opened_file}",
@@ -3001,6 +3085,9 @@ class MainWindow(QMainWindow):
             PaletteCommand("Selene IA", "Imagen del portapapeles a LaTeX (OCR)", self.ocr_clipboard_image_with_ai, "Ctrl+Alt+V", "captura foto ecuacion"),
             PaletteCommand("Selene IA", "Arreglar último error de compilación con IA", self._open_ai_and_fix_error, "", "debug fix log"),
             PaletteCommand("Selene IA", "Configurar proveedor y API Key de IA...", self.open_ai_settings, "", "gemini ollama openai"),
+            # Colaboración
+            PaletteCommand("Colaborar", "Colaboración en tiempo real (Anfitrión / Invitado)...", self.open_collab_dialog, "", "compartir live red lan"),
+            PaletteCommand("Colaborar", "Sincronizar proyecto con Git / GitHub (Pull / Push / Clonar)...", self.open_git_sync_dialog, "", "git github gitlab sincronizar clonar pull push"),
             # Ayuda y diagnóstico
             PaletteCommand("Ayuda", "Comprobar entorno LaTeX (latexmk, lualatex, synctex)...", self.open_environment_check, "", "diagnostico instalar texlive miktex"),
             PaletteCommand("Ayuda", "Acerca de SeleneTeX...", self.open_about_dialog, "", "version licencia info"),
@@ -3032,6 +3119,116 @@ class MainWindow(QMainWindow):
         dlg = AboutDialog(ICON_PATH, self._current_theme, self)
         dlg.exec()
 
+    def open_collab_dialog(self):
+        ed = self.current_editor
+        fname = ed.file_path.name if ed.file_path is not None else "Sin título.tex"
+        dlg = CollabDialog(self.collab_session, ed, fname, self._current_theme, self)
+        dlg.exec()
+
+    def _on_collab_state_changed(self, active: bool, label: str):
+        if hasattr(self, "btn_collab"):
+            self.btn_collab.setText(f" {label}")
+            t = SEMANTIC_TOKENS.get(self._current_theme, SEMANTIC_TOKENS["dark"])
+            col = "#34d399" if active else t["text_muted"]
+            self.btn_collab.setIcon(svg_icon("users", col, 13))
+
+    def _on_collab_guest_document_ready(self, filename: str, initial_text: str):
+        cur = self.current_editor
+        if self._is_reusable_empty_tab(cur):
+            cur.setPlainText(initial_text)
+            cur.document().setModified(False)
+            cur.file_path = None
+            target = cur
+        else:
+            target = self._create_editor_tab(file_path=None, content=initial_text, activate=True)
+        idx = self.editor_tabs.indexOf(target)
+        if idx >= 0:
+            self.editor_tabs.setTabText(idx, f"⇄ {filename}")
+        self.collab_session.attach_guest_editor(target)
+        self.update_title()
+        self.update_outline()
+        self.update_word_count()
+        self.update_cursor_status()
+
+    def _on_collab_error(self, msg: str):
+        self.statusBar().showMessage(msg, 6000)
+
+    def _on_collab_info(self, msg: str):
+        self.statusBar().showMessage(msg, 4000)
+
+    def _git_project_dir(self) -> pathlib.Path | None:
+        if self._project_root is not None and self._project_root != pathlib.Path.home():
+            return self._project_root
+        return self._active_project_dir()
+
+    def open_git_sync_dialog(self):
+        proj_dir = self._git_project_dir()
+        dlg = GitSyncDialog(
+            project_dir=proj_dir,
+            save_before_sync_cb=self.save_all_tabs,
+            theme_name=self._current_theme,
+            parent=self,
+        )
+        dlg.sync_completed.connect(self._on_git_sync_completed)
+        dlg.repo_cloned.connect(self._on_git_repo_cloned)
+        dlg.exec()
+
+    def _on_git_sync_completed(self):
+        self._reload_open_tabs_from_disk()
+        self._refresh_git_status_indicator()
+        self.statusBar().showMessage("Proyecto sincronizado con Git", 3500)
+
+    def _on_git_repo_cloned(self, target_dir: pathlib.Path):
+        self.update_project_root(target_dir)
+        # Abrir automáticamente el primer .tex encontrado (priorizando main.tex)
+        main_tex = target_dir / "main.tex"
+        if main_tex.is_file():
+            self.load_file(main_tex)
+        else:
+            tex_files = sorted(target_dir.glob("*.tex"))
+            if tex_files:
+                self.load_file(tex_files[0])
+        self._refresh_git_status_indicator()
+        self.statusBar().showMessage(f"Proyecto clonado y abierto: {target_dir.name}", 4500)
+
+    def _reload_open_tabs_from_disk(self):
+        """Recarga pestañas abiertas cuyo archivo haya cambiado en disco tras un git pull/sync."""
+        for ed in self.iter_editors():
+            fpath = ed.file_path
+            if fpath is None or not fpath.is_file() or ed.document().isModified():
+                continue
+            try:
+                disk_text = fpath.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            if disk_text != ed.toPlainText():
+                line = ed.textCursor().blockNumber() + 1
+                ed.setPlainText(disk_text)
+                ed.document().setModified(False)
+                ed.go_to_line(line)
+                self._update_tab_appearance(ed)
+        self.update_outline()
+        self.update_word_count()
+
+    def _refresh_git_status_indicator(self):
+        if not hasattr(self, "btn_git"):
+            return
+        t = SEMANTIC_TOKENS.get(self._current_theme, SEMANTIC_TOKENS["dark"])
+        st = get_repo_status(self._git_project_dir())
+        if st["is_repo"]:
+            branch = st["branch"] or "main"
+            dirty = " •" if st["changed_count"] > 0 else ""
+            self.btn_git.setText(f" {branch}{dirty}")
+            col = "#fbbf24" if st["changed_count"] > 0 else t["accent_text"]
+            self.btn_git.setIcon(svg_icon("git_branch", col, 13))
+            self.btn_git.setToolTip(
+                f"Git ({branch}) — {st['changed_count']} archivo(s) modificado(s). Clic para sincronizar."
+            )
+        else:
+            self.btn_git.setText(" Git")
+            self.btn_git.setIcon(svg_icon("git_branch", t["text_muted"], 13))
+            self.btn_git.setToolTip("Sincronizar o clonar proyecto con Git / GitHub")
+
     # ------------------------------------------------------------------
     # Plantillas y cierre
     # ------------------------------------------------------------------
@@ -3061,6 +3258,8 @@ class MainWindow(QMainWindow):
                 if not self.maybe_save(editor):
                     event.ignore()
                     return
+        if getattr(self, "collab_session", None) is not None and self.collab_session.is_active:
+            self.collab_session.stop()
         if getattr(self, "ai_worker", None) is not None and self.ai_worker.isRunning():
             self.ai_worker.cancel()
         self.save_session_state()
@@ -3090,6 +3289,20 @@ class MainWindow(QMainWindow):
         self.lbl_status.setObjectName("statusBadge")
         self.statusBar().addPermanentWidget(self.lbl_status)
 
+        self.btn_collab = QPushButton(" Colaborar", self)
+        self.btn_collab.setObjectName("statusToggleBtn")
+        self.btn_collab.setIconSize(QSize(13, 13))
+        self.btn_collab.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_collab.setToolTip("Edición colaborativa en tiempo real (Anfitrión / Invitado)")
+        self.btn_collab.clicked.connect(self.open_collab_dialog)
+
+        self.btn_git = QPushButton(" Git", self)
+        self.btn_git.setObjectName("statusToggleBtn")
+        self.btn_git.setIconSize(QSize(13, 13))
+        self.btn_git.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_git.setToolTip("Sincronizar o clonar proyecto con Git / GitHub")
+        self.btn_git.clicked.connect(self.open_git_sync_dialog)
+
         self.btn_engine = QPushButton(self._compile_engine, self)
         self.btn_engine.setObjectName("statusToggleBtn")
         self.btn_engine.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -3106,7 +3319,7 @@ class MainWindow(QMainWindow):
         self.lbl_cursor.setMinimumWidth(92)
         self.lbl_cursor.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
-        for lbl in (self.btn_engine, self.lbl_pages, self.lbl_words, self.lbl_cursor):
+        for lbl in (self.btn_collab, self.btn_git, self.btn_engine, self.lbl_pages, self.lbl_words, self.lbl_cursor):
             self.statusBar().addPermanentWidget(self._make_status_sep())
             self.statusBar().addPermanentWidget(lbl)
 

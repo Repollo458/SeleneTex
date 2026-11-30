@@ -1,6 +1,6 @@
 [project]
 name = "selenetex"
-version = "1.0.0"
+version = "1.1.0"
 description = "Editor LaTeX moderno de escritorio con visor PDF, SyncTeX, herramientas visuales e IA integrada."
 readme = "README.md"
 license = { text = "MIT" }
@@ -8,6 +8,7 @@ requires-python = ">=3.10"
 dependencies = [
     "PySide6>=6.6.0",
     "PyMuPDF>=1.24.0",
+    "pycrdt>=0.12.0",
 ]
 
 [project.scripts]
@@ -17,7 +18,9 @@ selenetex = "mainwindow:main"
 files = [
     "ai_client.py",
     "code_editor.py",
+    "collaboration.py",
     "form.ui",
+    "git_sync.py",
     "help_dialogs.py",
     "highlighter.py",
     "icons.py",

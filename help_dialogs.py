@@ -1,9 +1,12 @@
 # This Python file uses the following encoding: utf-8
 """Diálogos de Ayuda de SeleneTeX: comprobación del entorno LaTeX y Acerca de."""
 
+import glob
+import os
 import pathlib
 import platform
 import shutil
+import sys
 
 from PySide6.QtCore import QSize, Qt
 from PySide6.QtGui import QPixmap
@@ -21,7 +24,7 @@ from PySide6.QtWidgets import (
 from highlighter import SEMANTIC_TOKENS
 from icons import svg_icon
 
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 
 _TEX_TOOLS: list[tuple[str, str, bool]] = [
     ("latexmk", "Compilación automática (recomendado)", True),
@@ -32,12 +35,143 @@ _TEX_TOOLS: list[tuple[str, str, bool]] = [
 ]
 
 
+def _read_windows_registry_paths() -> list[str]:
+    """Lee el PATH actualizado del registro de Windows (usuario + sistema)."""
+    if sys.platform != "win32":
+        return []
+    entries: list[str] = []
+    try:
+        import winreg
+
+        for root_key, subkey in (
+            (winreg.HKEY_CURRENT_USER, r"Environment"),
+            (
+                winreg.HKEY_LOCAL_MACHINE,
+                r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+            ),
+        ):
+            try:
+                with winreg.OpenKey(root_key, subkey) as key:
+                    val, _ = winreg.QueryValueEx(key, "Path")
+                    if isinstance(val, str):
+                        expanded = os.path.expandvars(val)
+                        entries.extend(p.strip() for p in expanded.split(os.pathsep) if p.strip())
+            except OSError:
+                continue
+    except Exception:
+        pass
+    return entries
+
+
+def _candidate_tex_dirs() -> list[str]:
+    """Devuelve rutas típicas de MiKTeX, TeX Live, MacTeX, TinyTeX y Perl según el SO."""
+    sys_name = platform.system()
+    dirs: list[str] = []
+
+    if sys_name == "Windows":
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        prog_files = os.environ.get("ProgramFiles", r"C:\Program Files")
+        prog_x86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+        appdata = os.environ.get("APPDATA", "")
+
+        candidates = [
+            os.path.join(local_app, "Programs", "MiKTeX", "miktex", "bin", "x64"),
+            os.path.join(local_app, "Programs", "MiKTeX", "miktex", "bin"),
+            os.path.join(prog_files, "MiKTeX", "miktex", "bin", "x64"),
+            os.path.join(prog_files, "MiKTeX", "miktex", "bin"),
+            os.path.join(prog_files, "MiKTeX 2.9", "miktex", "bin", "x64"),
+            os.path.join(prog_x86, "MiKTeX", "miktex", "bin"),
+            os.path.join(prog_x86, "MiKTeX 2.9", "miktex", "bin"),
+            os.path.join(appdata, "TinyTeX", "bin", "windows"),
+            os.path.join(appdata, "TinyTeX", "bin", "win32"),
+            r"C:\Strawberry\perl\bin",
+            r"C:\Strawberry\c\bin",
+        ]
+        # TeX Live en Windows: C:\texlive\<año>\bin\windows o win32 (más reciente primero)
+        for pattern in (r"C:\texlive\*\bin\windows", r"C:\texlive\*\bin\win32"):
+            candidates.extend(sorted(glob.glob(pattern), reverse=True))
+        dirs.extend(candidates)
+
+    elif sys_name == "Darwin":
+        home = str(pathlib.Path.home())
+        candidates = [
+            "/Library/TeX/texbin",
+            "/usr/texbin",
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+        ]
+        candidates.extend(
+            sorted(glob.glob(os.path.join(home, "Library", "TinyTeX", "bin", "*")), reverse=True)
+        )
+        dirs.extend(candidates)
+
+    else:
+        home = str(pathlib.Path.home())
+        candidates = [
+            "/usr/local/bin",
+            "/usr/bin",
+        ]
+        candidates.extend(
+            sorted(glob.glob("/usr/local/texlive/*/bin/*"), reverse=True)
+        )
+        candidates.extend(
+            sorted(glob.glob(os.path.join(home, ".TinyTeX", "bin", "*")), reverse=True)
+        )
+        dirs.extend(candidates)
+
+    return [d for d in dirs if d and os.path.isdir(d)]
+
+
+def build_tex_search_path() -> str:
+    """Construye un PATH enriquecido (PATH actual + registro Windows + carpetas estándar TeX)."""
+    seen: set[str] = set()
+    ordered: list[str] = []
+
+    raw_parts = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p.strip()]
+    raw_parts.extend(_read_windows_registry_paths())
+    raw_parts.extend(_candidate_tex_dirs())
+
+    norm_case = sys.platform == "win32"
+    for p in raw_parts:
+        cleaned = os.path.normpath(p.strip().strip('"'))
+        key = cleaned.lower() if norm_case else cleaned
+        if key not in seen:
+            seen.add(key)
+            ordered.append(cleaned)
+    return os.pathsep.join(ordered)
+
+
+def sync_process_tex_path() -> str:
+    """Actualiza os.environ['PATH'] con las rutas TeX descubiertas para QProcess y subprocess."""
+    enriched = build_tex_search_path()
+    os.environ["PATH"] = enriched
+    return enriched
+
+
+def find_tex_binary(binary: str) -> str | None:
+    """Localiza un binario TeX en cualquier SO (incluyendo MiKTeX/MacTeX fuera del PATH inicial)."""
+    search_path = build_tex_search_path()
+    found = shutil.which(binary, path=search_path)
+    if found:
+        return found
+    # Fallback explícito en Windows si PATHEXT estuviera incompleto
+    if sys.platform == "win32" and not binary.lower().endswith((".exe", ".cmd", ".bat")):
+        for ext in (".exe", ".cmd", ".bat"):
+            found = shutil.which(binary + ext, path=search_path)
+            if found:
+                return found
+    return None
+
+
 def _install_hint_for_platform() -> tuple[str, str]:
     sys_name = platform.system()
     if sys_name == "Darwin":
         return ("macOS (Homebrew + BasicTeX / MacTeX)", "brew install --cask mactex-no-gui")
     if sys_name == "Windows":
-        return ("Windows (winget + MiKTeX)", "winget install MiKTeX.MiKTeX")
+        return (
+            "Windows (winget + MiKTeX + Strawberry Perl)",
+            "winget install MiKTeX.MiKTeX && winget install StrawberryPerl.StrawberryPerl",
+        )
     return (
         "Linux (Ubuntu / Debian)",
         "sudo apt update && sudo apt install texlive-latex-extra texlive-luatex latexmk",
@@ -138,17 +272,24 @@ class EnvironmentCheckDialog(QDialog):
             if w is not None:
                 w.deleteLater()
 
+        sync_process_tex_path()
         t = SEMANTIC_TOKENS.get(self._theme, SEMANTIC_TOKENS["dark"])
         missing_required: list[str] = []
 
-        for row_idx, (binary, desc, required) in enumerate(_TEX_TOOLS):
-            found_path = shutil.which(binary)
-            if not found_path and required:
+        tools_to_check = list(_TEX_TOOLS)
+        if platform.system() == "Windows":
+            tools_to_check.append(("perl", "Requerido por latexmk en MiKTeX (opcional si compilas directo)", False))
+
+        for row_idx, (binary, desc, required) in enumerate(tools_to_check):
+            found_path = find_tex_binary(binary)
+            # En Windows con MiKTeX, latexmk es opcional si lualatex/pdflatex están presentes
+            effective_required = required and not (platform.system() == "Windows" and binary == "latexmk")
+            if not found_path and effective_required:
                 missing_required.append(binary)
 
             if found_path:
                 badge_color = t["success_text"]
-            elif required:
+            elif effective_required:
                 badge_color = t["danger_text"]
             else:
                 badge_color = t["warn_text"]
@@ -166,8 +307,16 @@ class EnvironmentCheckDialog(QDialog):
             lbl_desc = QLabel(desc, self.list_frame)
             lbl_desc.setStyleSheet(f"color:{t['text_muted']};font-size:12px;")
 
-            status_txt = found_path if found_path else ("Falta (recomendado)" if required else "No instalado")
+            if found_path:
+                display_path = (
+                    f"...{found_path[-40:]}" if len(found_path) > 43 else found_path
+                )
+                status_txt = display_path
+            else:
+                status_txt = "Falta (recomendado)" if effective_required else "No instalado"
             status = QLabel(status_txt, self.list_frame)
+            if found_path:
+                status.setToolTip(found_path)
             status.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             status.setStyleSheet(
                 f"color:{t['text_secondary'] if found_path else badge_color};"
@@ -249,6 +398,7 @@ class AboutDialog(QDialog):
             "• <b>Editor multipestaña</b> con autocompletado contextual (\\ref, \\cite) y diagnósticos en línea.<br>"
             "• <b>Visor PDF HiDPI</b> con SyncTeX bidireccional, búsqueda, selección, doble página y Modo Noche.<br>"
             "• <b>Herramientas visuales</b>: generador de tablas, paleta de símbolos, gestor BibTeX/DOI y preview de fórmulas/TikZ.<br>"
+            "• <b>Colaboración y Git</b>: edición en tiempo real (CRDT + cursores remotos) y sincronización integrada con Git/GitHub.<br>"
             "• <b>Selene IA</b>: contexto inteligente del proyecto, Imagen a LaTeX (OCR), diff visual y soporte Gemini / Ollama local."
             "</div>",
             card,

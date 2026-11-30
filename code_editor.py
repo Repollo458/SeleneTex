@@ -289,8 +289,11 @@ def _scan_sty_commands(pkg_name: str) -> set[str]:
         return _STY_COMMANDS_CACHE[pkg_name]
     cmds: set[str] = set()
     try:
+        from help_dialogs import find_tex_binary
+
+        kpse_bin = find_tex_binary("kpsewhich") or "kpsewhich"
         res = subprocess.run(
-            ["kpsewhich", f"{pkg_name}.sty"],
+            [kpse_bin, f"{pkg_name}.sty"],
             capture_output=True,
             text=True,
             timeout=0.5,
@@ -583,6 +586,7 @@ class CodeEditor(QPlainTextEdit):
         self._tab_width = 4
         self.auto_close_enabled = True
         self._search_selections: list[QTextEdit.ExtraSelection] = []
+        self._remote_cursors: dict[str, dict] = {}
         self._diagnostics: dict[int, list[tuple[str, str]]] = {}
         self._project_context_provider = None
         self._completion_mode = "cmd"  # "cmd", "ref", "cite"
@@ -1031,8 +1035,119 @@ class CodeEditor(QPlainTextEdit):
         extra_selections.extend(self._build_diagnostic_selections())
         extra_selections.extend(self._build_bracket_selections())
         extra_selections.extend(self._search_selections)
+        extra_selections.extend(self._build_remote_cursor_selections())
         self.setExtraSelections(extra_selections)
         self.line_number_area.update()
+
+    # ------------------------------------------------------------------
+    # Cursores remotos (colaboración en tiempo real)
+    # ------------------------------------------------------------------
+    def set_remote_cursor(
+        self,
+        client_id: str,
+        name: str,
+        color: str,
+        pos: int,
+        anchor: int,
+    ):
+        self._remote_cursors[client_id] = {
+            "name": name or "Invitado",
+            "color": color or "#38bdf8",
+            "pos": max(0, int(pos)),
+            "anchor": max(0, int(anchor)),
+        }
+        self.highlight_current_line()
+        self.viewport().update()
+
+    def remove_remote_cursor(self, client_id: str):
+        if client_id in self._remote_cursors:
+            del self._remote_cursors[client_id]
+            self.highlight_current_line()
+            self.viewport().update()
+
+    def clear_remote_cursors(self):
+        if self._remote_cursors:
+            self._remote_cursors.clear()
+            self.highlight_current_line()
+            self.viewport().update()
+
+    def _build_remote_cursor_selections(self) -> list[QTextEdit.ExtraSelection]:
+        if not self._remote_cursors:
+            return []
+        selections: list[QTextEdit.ExtraSelection] = []
+        doc = self.document()
+        max_pos = max(0, doc.characterCount() - 1)
+        for info in self._remote_cursors.values():
+            pos = min(max(0, info["pos"]), max_pos)
+            anchor = min(max(0, info["anchor"]), max_pos)
+            if pos == anchor:
+                continue
+            c = QTextCursor(doc)
+            c.setPosition(anchor)
+            c.setPosition(pos, QTextCursor.MoveMode.KeepAnchor)
+            sel = QTextEdit.ExtraSelection()
+            bg = QColor(info["color"])
+            bg.setAlpha(65 if self.dark_mode else 55)
+            sel.format.setBackground(bg)
+            sel.cursor = c
+            selections.append(sel)
+        return selections
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if not self._remote_cursors:
+            return
+        doc = self.document()
+        max_pos = max(0, doc.characterCount() - 1)
+        vp_rect = self.viewport().rect()
+
+        painter = QPainter(self.viewport())
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        tag_font = QFont(self.font())
+        tag_font.setPointSize(max(7, self.font().pointSize() - 2))
+        tag_font.setBold(True)
+        painter.setFont(tag_font)
+        fm = QFontMetrics(tag_font)
+
+        for info in self._remote_cursors.values():
+            pos = min(max(0, info["pos"]), max_pos)
+            c = QTextCursor(doc)
+            c.setPosition(pos)
+            rect = self.cursorRect(c)
+            if rect.bottom() < 0 or rect.top() > vp_rect.height():
+                continue
+
+            col = QColor(info["color"])
+            # Barra vertical del cursor remoto (2px)
+            painter.fillRect(QRect(rect.left(), rect.top(), 2, max(12, rect.height())), col)
+
+            # Etiqueta flotante con el nombre del participante
+            label = info["name"][:18]
+            tw = fm.horizontalAdvance(label)
+            th = fm.height()
+            pad_x = 5
+            pad_y = 1
+            badge_w = tw + pad_x * 2
+            badge_h = th + pad_y * 2
+            badge_x = min(rect.left(), max(0, vp_rect.width() - badge_w - 2))
+            badge_y = rect.top() - badge_h
+            if badge_y < 0:
+                badge_y = rect.bottom() + 1
+
+            badge_rect = QRectF(badge_x, badge_y, badge_w, badge_h)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(col)
+            painter.drawRoundedRect(badge_rect, 3.5, 3.5)
+
+            # Color de texto con contraste automático
+            lum = 0.299 * col.red() + 0.587 * col.green() + 0.114 * col.blue()
+            painter.setPen(QColor("#0f172a") if lum > 155 else QColor("#ffffff"))
+            painter.drawText(
+                badge_rect,
+                Qt.AlignmentFlag.AlignCenter,
+                label,
+            )
+        painter.end()
 
     def set_dark_mode(self, dark: bool):
         self.dark_mode = dark
